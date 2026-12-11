@@ -50,6 +50,13 @@ static class Native {
     [DllImport("gdi32.dll")] public static extern IntPtr CreateDIBSection(IntPtr dc, ref BMI bmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
     [StructLayout(LayoutKind.Sequential)] public struct BMI { public int size, width, height; public short planes, bitCount; public int compression, sizeImage, xppm, yppm, clrUsed, clrImportant; }
     [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr mon, ref MONITORINFO mi);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int v, int size);
+    [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int size; public RECT mon, work; public int flags; }
     [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out SPS s);
     [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
@@ -418,7 +425,7 @@ static class ClaudeStatus {
     public static string File_ { get { var d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WindowGlass"); Directory.CreateDirectory(d); return Path.Combine(d, "claude.txt"); } }
     public static int State;   // 0 none, 1 idle session, 2 working, 3 attention
     public static void Record(string evt, string json) {
-        string sid = Extract(json, "session_id"); if (string.IsNullOrEmpty(sid)) sid = "?";
+        string sid = Extract(json, "session_id"); if (string.IsNullOrEmpty(sid)) return;   // no session id = nothing could ever clear the entry (a stuck "!")
         string tp = (Extract(json, "transcript_path") ?? "").Replace("\\/", "/").Replace("\\\\", "\\");   // the session's transcript: written again as soon as it moves on
         string state = null;
         switch (evt) {
@@ -448,7 +455,7 @@ static class ClaudeStatus {
         int st = 0;
         try {
             if (File.Exists(File_)) foreach (var l in File.ReadAllLines(File_)) {
-                var parts = l.Split('|'); if (parts.Length < 3) continue; long t; if (!long.TryParse(parts[2], out t)) continue;
+                var parts = l.Split('|'); if (parts.Length < 3 || parts[0] == "?") continue; long t; if (!long.TryParse(parts[2], out t)) continue;
                 string only = Environment.GetEnvironmentVariable("WINDOWGLASS_CLAUDE_ONLY"); if (!string.IsNullOrEmpty(only) && parts[0] != only) continue;
                 double age = (DateTime.UtcNow - new DateTime(t)).TotalMinutes; string state = parts[1];
                 if (state == "attention" && parts.Length > 3 && parts[3].Length > 0) {   // answered without a prompt (AskUserQuestion, permission dialog): the transcript moves on, the alert is over
@@ -919,10 +926,10 @@ unsafe class Overlay : Form {
         if (m.Msg == WM_APP_CMD) { try { if (File.Exists(cmdFile)) { foreach (var line in File.ReadAllLines(cmdFile)) Clocks.Apply(line); File.Delete(cmdFile); } } catch { } Wake(); return; }
         if (m.Msg == 0x84) { m.Result = captureOn ? (IntPtr)1 /*HTCLIENT*/ : (IntPtr)(-1); return; }
         if (m.Msg == 0x0201 && captureOn) { pressedZone = hitZone; Wake(); return; }
-        if (m.Msg == 0x0202 && captureOn) { int z = hitZone; pressedZone = 0; new Thread(() => { if (z == 2) MediaSource.Prev(); else if (z == 4) MediaSource.Next(); else if (z == 1) MediaSource.OpenApp(); else MediaSource.TogglePlayPause(); }) { IsBackground = true }.Start(); return; }   // click: cover/play = toggle, prev, next
-        if (m.Msg == 0x0205 && captureOn) { new Thread(() => MediaSource.Next()) { IsBackground = true }.Start(); return; }                      // right click: next track
-        if (m.Msg == 0x0208 && captureOn) { new Thread(() => MediaSource.Prev()) { IsBackground = true }.Start(); return; }                      // middle click: previous
-        if (m.Msg == 0x020A && captureOn) { int d = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF); float step = 0.02f * (d / 120f); new Thread(() => MediaSource.VolumeStep(step)) { IsBackground = true }.Start(); return; }   // wheel: volume
+        if (m.Msg == 0x0202 && captureOn) { int z = hitZone; pressedZone = 0; if (z == 0) return; new Thread(() => { if (z == 2) MediaSource.Prev(); else if (z == 4) MediaSource.Next(); else if (z == 1) MediaSource.OpenApp(); else MediaSource.TogglePlayPause(); }) { IsBackground = true }.Start(); return; }   // click: cover/play = toggle, prev, next
+        if (m.Msg == 0x0205 && captureOn && hitZone != 0) { new Thread(() => MediaSource.Next()) { IsBackground = true }.Start(); return; }                      // right click: next track
+        if (m.Msg == 0x0208 && captureOn && hitZone != 0) { new Thread(() => MediaSource.Prev()) { IsBackground = true }.Start(); return; }                      // middle click: previous
+        if (m.Msg == 0x020A && captureOn && hitZone != 0) { int d = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF); float step = 0.02f * (d / 120f); new Thread(() => MediaSource.VolumeStep(step)) { IsBackground = true }.Start(); return; }   // wheel: volume
         if (m.Msg == 0x21) { m.Result = (IntPtr)3; return; }
         base.WndProc(ref m);
     }
@@ -1869,18 +1876,46 @@ unsafe class Overlay : Form {
         Native.RECT r; Native.GetWindowRect(tb, out r);
         return r.T >= screenH - 3;
     }
-    bool ForegroundIsFullscreen() {
-        int st; if (Native.SHQueryUserNotificationState(out st) == 0 && (st == 2 || st == 3 || st == 4)) return true;
+    string fsWhy = ""; IntPtr fsWnd;
+    bool ForegroundIsFullscreen() {   // only a window filling the capsule's own monitor counts: QUNS_BUSY (2) also fires for a fullscreen app on the other monitor, so it is not trusted
+        int st; if (Native.SHQueryUserNotificationState(out st) == 0 && (st == 3 || st == 4)) { fsWhy = "quns=" + st; fsWnd = IntPtr.Zero; return true; }
         IntPtr fg = Native.GetForegroundWindow();
         if (fg == IntPtr.Zero || fg == Handle) return false;
         string cls = Native.ClassOf(fg);
         if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd") return false;
-        if ((Native.GetWindowLong(fg, -16) & 0x01000000) != 0) return false;
+        IntPtr mon = Native.MonitorFromWindow(fg, 2 /*NEAREST*/);
+        if (mon != Native.MonitorFromWindow(Handle, 2)) return false;
+        var mi = new Native.MONITORINFO { size = Marshal.SizeOf(typeof(Native.MONITORINFO)) };
+        if (!Native.GetMonitorInfo(mon, ref mi)) return false;
         Native.RECT r; Native.GetWindowRect(fg, out r);
-        return r.L <= 0 && r.T <= 0 && r.R >= screenW && r.B >= screenH;
+        if (!(r.L <= mi.mon.L && r.T <= mi.mon.T && r.R >= mi.mon.R && r.B >= mi.mon.B)) return false;
+        int style = Native.GetWindowLong(fg, -16);
+        if ((style & 0x01000000) != 0 && (style & 0x00C00000) == 0x00C00000) return false;   // maximized with a title bar; Chrome keeps WS_MAXIMIZE in fullscreen but drops WS_CAPTION
+        fsWhy = cls + " style=0x" + style.ToString("X8"); fsWnd = fg; return true;
+    }
+    static string ProcName(IntPtr h) { try { uint pid; Native.GetWindowThreadProcessId(h, out pid); return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch { return "?"; } }
+    IntPtr CoveringWindow() {   // a visible window stacked above the capsule that overlaps it (only other topmost windows can be above a topmost one)
+        uint me; Native.GetWindowThreadProcessId(Handle, out me);
+        IntPtr h = Native.GetWindow(Handle, 3 /*GW_HWNDPREV*/);
+        for (int n = 0; h != IntPtr.Zero && n < 200; n++, h = Native.GetWindow(h, 3)) {
+            if (!Native.IsWindowVisible(h)) continue;
+            int cloaked; if (Native.DwmGetWindowAttribute(h, 14 /*DWMWA_CLOAKED*/, out cloaked, 4) == 0 && cloaked != 0) continue;
+            uint pid; Native.GetWindowThreadProcessId(h, out pid); if (pid == me) continue;
+            Native.RECT r; Native.GetWindowRect(h, out r);
+            if (r.L < winX + winW && r.R > winX && r.T < winY + winH && r.B > winY) return h;
+        }
+        return IntPtr.Zero;
+    }
+    DateTime lastVisLog = DateTime.MinValue;
+    void VisLog(string s) {   // %LOCALAPPDATA%\WindowGlass\visibility.log: why the capsule hid or got re-raised, for the cases that only happen now and then
+        try {
+            string f = Path.Combine(Path.GetDirectoryName(ClaudeStatus.File_), "visibility.log");
+            if (File.Exists(f) && new FileInfo(f).Length > 64 * 1024) File.Delete(f);
+            File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + s + "\r\n");
+        } catch { }
     }
 
-    int pollN;
+    int pollN, pollN2;
     int dispPollN;
     void Poll() {
         var p = pending; if (p != null) { pending = null; Relayout(p, false); }
@@ -1891,13 +1926,22 @@ unsafe class Overlay : Form {
         if (Environment.GetEnvironmentVariable("WINDOWGLASS_DEBUG") == "1" && ++pollN % 25 == 0) try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dev", "poll.txt"), DateTime.Now.ToString("HH:mm:ss") + " model=" + (model != null) + " content=" + (content != null) + " gcov=" + (gcov != null) + " hidden=" + TaskbarHidden() + " fs=" + ForegroundIsFullscreen() + " shown=" + shown + " claude=" + ClaudeStatus.State + " media=" + (model != null && model.Media != null ? (model.Media.Playing ? "playing" : model.Media.Remote ? "remote" : model.Media.Paused ? "paused" : "none") : "-") + " mask=" + statusMask + " expand=" + expand.ToString("F2") + " win=" + winX + "," + winY + " " + winW + "x" + winH + " idle=" + idle + " produced=" + producedN + " composeMsTotal=" + (int)composeMs + " skipMsTotal=" + (int)skipMs + " animFrames=" + animFrames + " stages[cap,hash,blur,shadowclone,loop,content,push,-,relayout,geom,tables]=" + string.Join(",", Array.ConvertAll(stage, d => ((int)d).ToString())) + " lum=" + (int)lastLum + " mix=" + mix + " dark=" + darkContent + "\n"); } catch { }
         if (model == null || content == null || gcov == null) return;
         bool nearTaskbar = !(cfg.Anchor ?? "").StartsWith("top");                       // only a bottom-anchored capsule collides with the taskbar
-        bool want = enabled && (!nearTaskbar || TaskbarHidden()) && !(cfg.HideOnFullscreen && ForegroundIsFullscreen());
+        bool fullscreen = cfg.HideOnFullscreen && ForegroundIsFullscreen();
+        bool want = enabled && (!nearTaskbar || TaskbarHidden()) && !fullscreen;
         if (want && !shown) {
             shown = true; fade = cfg.FadeMs > 0 ? 0 : 1;
             lock (sync) { try { if (Compose(true)) frameReady = true; } catch { } Push(frame); }
             Native.ShowWindow(Handle, 8 /*SW_SHOWNA*/);
             Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
-        } else if (!want && shown) { shown = false; fade = 0; Native.ShowWindow(Handle, 0); }
+            VisLog("shown");
+        } else if (!want && shown) { shown = false; fade = 0; Native.ShowWindow(Handle, 0); VisLog("hidden: " + (!enabled ? "turned off" : fullscreen ? "fullscreen " + fsWhy + (fsWnd != IntPtr.Zero ? " (" + ProcName(fsWnd) + ")" : "") : "taskbar showing")); }
+        if (shown && pollN2++ % 10 == 0) {   // ~4 Hz: TopMost is only claimed once at show, so any topmost window activated later (mini players, Task Manager, PiP) ends up above us; take the top back
+            IntPtr cover = CoveringWindow();
+            if (cover != IntPtr.Zero) {
+                Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200 /*NOOWNERZORDER*/);
+                if ((DateTime.UtcNow - lastVisLog).TotalSeconds > 30) { lastVisLog = DateTime.UtcNow; VisLog("raised above " + Native.ClassOf(cover) + " (" + ProcName(cover) + ") style=0x" + Native.GetWindowLong(cover, -16).ToString("X8") + (cover == Native.GetForegroundWindow() ? " foreground" : "")); }
+            }
+        }
         if (shown && fade < 1) { fade = Math.Min(1, fade + (double)pollTimer.Interval / Math.Max(1, cfg.FadeMs)); lock (sync) Push(frame); }
         {   // audio tap runs only while the island is expanded (the expansion itself animates on the render thread)
             audio.SetCount(cfg.BarCount); if (expand > 0 && (rightTo == 1 || (rightFrom == 1 && rightT < 1))) audio.Start(); else audio.Stop();
@@ -1924,6 +1968,9 @@ unsafe class Overlay : Form {
                 for (int z = 1; z < 5; z++) { float tg = z == hitZone ? (pressedZone == z ? 1f : 0.5f) : 0f, a = zoneA[z]; if (a == tg) continue; a = a < tg ? Math.Min(tg, a + st) : Math.Max(tg, a - st); zoneA[z] = a; moved = true; }
                 if (moved) Wake();
             }
+        }
+        {   // mouse capture: only the media cover and buttons take clicks
+            if (!shown) hitZone = 0;
             bool wantCapture = hitZone != 0;
             if (wantCapture != captureOn) { captureOn = wantCapture; int ex = Native.GetWindowLong(Handle, -20); Native.SetWindowLong(Handle, -20, wantCapture ? (ex & ~0x20) : (ex | 0x20)); }
         }
