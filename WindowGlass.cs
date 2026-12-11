@@ -123,6 +123,7 @@ class Config {
     public bool MediaHover = true;         // hovering the album art opens title/artist/progress; the art then takes clicks
     public int HoverOpenMs = 350;          // dwell on the art before it opens
     public int HoverCloseMs = 250;         // grace after leaving before it closes
+    public bool BatteryHover = true;       // hovering the battery opens time left / charge rate / health
     public double InfoMaxWidth = 150;      // DIP; (unused by the downward layout, kept for old configs)
     public double DetailsHeight = 78;      // DIP; the second row that opens under the capsule
     public double CoverSize = 54;          // DIP; the enlarged cover in the second row
@@ -216,6 +217,7 @@ class Config {
                     case "slotms": c.SlotMs = Math.Max(1, int.Parse(v)); break;
                     case "privacydots": c.PrivacyDots = Bool(v); break;
                     case "mediahover": c.MediaHover = Bool(v); break;
+                    case "batteryhover": c.BatteryHover = Bool(v); break;
                     case "hoveropenms": c.HoverOpenMs = Math.Max(0, int.Parse(v)); break;
                     case "hoverclosems": c.HoverCloseMs = Math.Max(0, int.Parse(v)); break;
                     case "infomaxwidth": c.InfoMaxWidth = Dbl(v); break;
@@ -307,6 +309,7 @@ class Config {
 "TimerTint=0.6        # how far the timer leans toward TimerColor (0 = text colour)\r\n" +
 "SlotMs=220           # slot transition time\r\n" +
 "MediaHover=1         # hover the album art: title/artist/progress, click = play/pause, wheel = volume; hold Ctrl to click through\r\n" +
+"BatteryHover=1       # hover the battery: time left or charge rate, and battery health\r\n" +
 "HoverOpenMs=350\r\n" +
 "HoverCloseMs=250\r\n" +
 "DetailsHeight=78     # DIP, second row under the capsule\r\n" +
@@ -327,8 +330,8 @@ class Config {
 }
 
 class Model {
-    public string Time = "", Date = ""; public int Percent = 100; public bool Charging, Saver, HasBattery = true; public MediaState Media; public string Clock = "";
-    public bool SameAs(Model o) { return o != null && Time == o.Time && Date == o.Date && Percent == o.Percent && Charging == o.Charging && Saver == o.Saver && HasBattery == o.HasBattery && MediaSame(o.Media) && Clock == o.Clock; }
+    public string Batt = ""; public string Time = "", Date = ""; public int Percent = 100; public bool Charging, Saver, HasBattery = true; public MediaState Media; public string Clock = "";
+    public bool SameAs(Model o) { return o != null && Batt == o.Batt && Time == o.Time && Date == o.Date && Percent == o.Percent && Charging == o.Charging && Saver == o.Saver && HasBattery == o.HasBattery && MediaSame(o.Media) && Clock == o.Clock; }
     bool MediaSame(MediaState o) { bool a = Media != null && Media.Playing, b = o != null && o.Playing; bool pa = Media != null && Media.Paused, pb = o != null && o.Paused; return a == b && pa == pb && (Media == null ? "" : Media.Key) == (o == null ? "" : o.Key) && (Media == null ? null : Media.Art) == (o == null ? null : o.Art); }
 }
 
@@ -459,6 +462,64 @@ static class ClaudeStatus {
 }
 
 // Stopwatch and countdown timer owned by WindowGlass (the Windows Clock app keeps its own state private).
+// Windows' battery report, smoothed so the panel's numbers hold still: time left = energy remaining over the
+// power draw averaged across ~3 minutes, shown in 10 / 5 / 1 min steps (above 2 h / 1-2 h / under 1 h) and only
+// moved once the estimate has clearly left the shown value. Plugged in, the mode follows the charger (this laptop
+// trickle-charges near full, so the rate flips sign): 95% and up counts as full until it drops below 92%.
+static class BattStats {
+    public static string Title = "", Line2 = "", Line3 = "";
+    static double avgUse = double.NaN, avgChg = double.NaN, shownMin = double.NaN, shownFull = double.NaN, shownW = double.NaN;
+    static int lastMode = 99; static bool full; static DateTime last = DateTime.MinValue;
+    static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+    public static void Poll(bool ac, int pct) {
+        double rate = double.NaN, rem = double.NaN, cap = double.NaN, des = double.NaN;
+        try {
+            var r = Windows.Devices.Power.Battery.AggregateBattery.GetReport();
+            if (r.ChargeRateInMilliwatts.HasValue) rate = r.ChargeRateInMilliwatts.Value / 1000.0;
+            if (r.RemainingCapacityInMilliwattHours.HasValue) rem = r.RemainingCapacityInMilliwattHours.Value / 1000.0;
+            if (r.FullChargeCapacityInMilliwattHours.HasValue) cap = r.FullChargeCapacityInMilliwattHours.Value / 1000.0;
+            if (r.DesignCapacityInMilliwattHours.HasValue) des = r.DesignCapacityInMilliwattHours.Value / 1000.0;
+        } catch { return; }
+        var now = DateTime.UtcNow; double dt = Math.Min(60, Math.Max(0.05, (now - last).TotalSeconds)); last = now;
+        full = ac && (full ? pct >= 92 : pct >= 95);
+        int mode = !ac ? -1 : full ? 0 : 1;
+        bool reset = mode != lastMode; lastMode = mode;
+        if (reset) { avgUse = avgChg = shownMin = shownFull = shownW = double.NaN; }
+        if (mode < 0) {
+            if (!double.IsNaN(rate) && rate < -0.05) {
+                double use = -rate;
+                avgUse = double.IsNaN(avgUse) ? use : avgUse + (use - avgUse) * (1 - Math.Exp(-dt / 180.0));
+                if (!double.IsNaN(rem)) shownMin = Step(rem / avgUse * 60, shownMin);
+            }
+            Title = double.IsNaN(shownMin) ? "On battery" : Dur(shownMin) + " remaining";
+            Line2 = double.IsNaN(avgUse) ? "" : "Using " + avgUse.ToString("0.0", Inv) + " W";
+        } else if (mode > 0) {
+            double c = double.IsNaN(rate) ? 0 : Math.Max(0, rate);
+            avgChg = double.IsNaN(avgChg) ? c : avgChg + (c - avgChg) * (1 - Math.Exp(-dt / 10.0));
+            if (double.IsNaN(shownW) || Math.Abs(avgChg - shownW) >= 0.2) shownW = Math.Round(avgChg, 1);
+            Title = "Charging at " + shownW.ToString("0.0", Inv) + " W";
+            if (avgChg > 0.5 && !double.IsNaN(rem) && !double.IsNaN(cap)) { shownFull = Step(Math.Max(0, cap - rem) / avgChg * 60, shownFull); Line2 = "Full in about " + Dur(shownFull); }
+            else Line2 = "";
+        } else { Title = "Fully charged"; Line2 = "Plugged in"; }
+        var bits = new System.Collections.Generic.List<string>();
+        if (!double.IsNaN(cap) && !double.IsNaN(des) && des > 0) bits.Add("Health " + Math.Round(Math.Min(100, cap / des * 100)).ToString(Inv) + "%");
+        if (!double.IsNaN(rem) && !double.IsNaN(cap)) bits.Add(rem.ToString("0.0", Inv) + " of " + cap.ToString("0.0", Inv) + " Wh");
+        Line3 = string.Join("  \u00B7  ", bits.ToArray());
+    }
+
+    static double Step(double t, double shown) {
+        double step = t >= 120 ? 10 : t >= 60 ? 5 : 1;
+        if (double.IsNaN(shown) || Math.Abs(t - shown) >= 0.75 * step) return Math.Max(step, Math.Round(t / step) * step);
+        return shown;
+    }
+    static string Dur(double minutes) {
+        int mm = (int)Math.Round(minutes);
+        if (mm < 60) return mm + "m";
+        return mm % 60 == 0 ? (mm / 60) + "h" : (mm / 60) + "h " + (mm % 60) + "m";
+    }
+}
+
 static class Clocks {
     static readonly object L = new object();
     static bool swRunning; static DateTime swStart; static TimeSpan swAccum;
@@ -770,7 +831,9 @@ unsafe class Overlay : Form {
     // island slots: 0 none, 1 art, 2 ring (left); 0 none, 1 bars, 2 digits (right). Each slot crossfades from/to with t.
     int leftFrom, leftTo, rightFrom, rightTo; double leftT = 1, rightT = 1; bool ringIsTimer; string cmdFile;
     int statusMask, statusFrom; double statusT = 1; int statusX, statusW; int statusRightMask;   // bit 1 claude, 2 mic, 4 cam
-    volatile bool info;                    // media details open (hover on the art)
+    volatile bool info;                    // details open (hover on the art, or on the battery)
+    volatile bool battInfo;                // the open (or closing) details are the battery panel
+    bool hoverBatt; int battX0 = -1, battX1 = -1;   // what the current dwell is over; battery hover zone (1x, capsule-relative)
     double infoT, infoE;                   // open/close progress (linear, eased)
     DateTime pausedAt = DateTime.MinValue; bool wasPlaying; double mediaDim = 1;   // pause hold + dimming
     int rowH;                              // row-1 height in 1x px
@@ -925,7 +988,7 @@ unsafe class Overlay : Form {
                 statusRightMask = rightMask; if (rightMask != 0) lastRightStatus = rightMask;
                 statusLeftMask = leftMask; if (leftMask != 0) lastLeftStatus = leftMask;
                 if (statusT < 1) { statusT = Math.Min(1, statusT + now / (cfg.SlotMs / 1000.0)); slotAnim = true; }
-                { double it = (info && playing) ? 1 : 0; if (infoT != it) { double st2 = now / (cfg.DetailsMs / 1000.0); infoT = infoT < it ? Math.Min(it, infoT + st2) : Math.Max(it, infoT - st2); infoE = Ease(infoT); slotAnim = true; } }
+                { double it = (info && (battInfo || playing)) ? 1 : 0; if (infoT != it) { double st2 = now / (cfg.DetailsMs / 1000.0); infoT = infoT < it ? Math.Min(it, infoT + st2) : Math.Max(it, infoT - st2); infoE = Ease(infoT); slotAnim = true; } }
                 if (wantLeft != leftTo) { leftFrom = leftTo; leftTo = wantLeft; leftT = 0; }
                 if (wantRight != rightTo) { rightFrom = rightTo; rightTo = wantRight; rightT = 0; }
                 if (leftT < 1) { leftT = Math.Min(1, leftT + now / (cfg.SlotMs / 1000.0)); slotAnim = true; }
@@ -977,6 +1040,7 @@ unsafe class Overlay : Form {
                     m.HasBattery = (sps.flag & 128) == 0 && sps.pct != 255;
                     m.Percent = sps.pct == 255 ? 100 : sps.pct; m.Charging = sps.ac == 1; m.Saver = sps.saver == 1 || uiaSaver;
                 }
+                if (m.HasBattery && cfg.BatteryHover) { BattStats.Poll(m.Charging, m.Percent); if (battInfo && (info || infoT > 0)) m.Batt = BattStats.Title + "|" + BattStats.Line2 + "|" + BattStats.Line3; }
                 pending = m; try { wake.Set(); } catch { }
             } catch { }
             MediaSource.Changed.WaitOne(1000);
@@ -1201,7 +1265,7 @@ unsafe class Overlay : Form {
         int padX = (int)Math.Round(cfg.PadX * s), gap = (int)Math.Round(cfg.Gap * s);
         double e = expand; MediaState md = m.Media;
         double lw = SlotWLeft(leftFrom, s) + (SlotWLeft(leftTo, s) - SlotWLeft(leftFrom, s)) * Ease(leftT), rw = SlotWRight(rightFrom, s) + (SlotWRight(rightTo, s) - SlotWRight(rightFrom, s)) * Ease(rightT);
-        if (leftTo == 1 || leftFrom == 1) lw *= (1 - infoE);                               // the art leaves row 1 as it drops into row 2
+        if ((leftTo == 1 || leftFrom == 1) && !battInfo) lw *= (1 - infoE);                               // the art leaves row 1 as it drops into row 2
         int artW = (int)Math.Round(e * lw), gapA = (int)Math.Round(e * cfg.Gap * s * Math.Min(1, lw / Math.Max(1, cfg.ArtSize * s)));
         double leftPresence = (leftTo == 3 && leftFrom != 1 && leftFrom != 2) ? 0 : Math.Min(1, lw / Math.Max(1, cfg.ArtSize * s)), rightPresence = (rightTo == 5 && rightFrom != 1 && rightFrom != 2) ? 0 : Math.Min(1, rw / Math.Max(1, cfg.ArtSize * s));   // status icons keep the normal edge gap
         // the tight edge gap is for art/ring/bars; the small status dots and text keep the normal padding
@@ -1230,7 +1294,7 @@ unsafe class Overlay : Form {
                     g.Clear(Color.Transparent);
                     g.SmoothingMode = SmoothingMode.HighQuality; g.PixelOffsetMode = PixelOffsetMode.HighQuality; g.TextRenderingHint = TextRenderingHint.AntiAlias;
                     float ty = (rowHpx - tsz.Height) / 2f;
-                    if (infoE <= 0 && artW > 0 && md != null && md.Art != null && (leftTo == 1 || leftFrom == 1)) {   // album art, rounded, fading in with the expansion
+                    if ((infoE <= 0 || battInfo) && artW > 0 && md != null && md.Art != null && (leftTo == 1 || leftFrom == 1)) {   // album art, rounded, fading in with the expansion
                         double artA = e * (leftTo == 1 ? Ease(leftT) : 1 - Ease(leftT)) * mediaDim;
                         int awFull = (int)Math.Round(cfg.ArtSize * s); int aw = (int)Math.Round(awFull * (0.7 + 0.3 * artA)); int ay = (rowHpx - aw) / 2, ax = padL + (int)Math.Round(lw) - awFull + (awFull - aw) / 2;
                         using (var ia = new ImageAttributes()) using (var pathA = Pill(ax, ay, aw, aw, (float)(5 * s))) {
@@ -1245,6 +1309,7 @@ unsafe class Overlay : Form {
                     DrawTile(g, timeTile, tx, ty, 1);
                     if (m.HasBattery) {
                         int bx = tx + textW + gap, by = (rowHpx - battH) / 2;
+                        battX0 = (bx - (int)Math.Round(5 * s)) / SS; battX1 = (bx + battW + capWd + (int)Math.Round(6 * s)) / SS;
                         // green while charging, yellow with energy saver on, red below LowPercent, white otherwise
                         bool plain = !m.Charging && !m.Saver && m.Percent >= cfg.LowPercent;
                         Color fill = m.Charging ? Config.Col(cfg.ChargingColor, Color.LimeGreen) : m.Saver ? Config.Col(cfg.SaverColor, Color.Gold) : m.Percent < cfg.LowPercent ? Config.Col(cfg.LowColor, Color.Red) : (dark ? fg : Config.Col(cfg.BatteryColor, Color.White));
@@ -1275,7 +1340,8 @@ unsafe class Overlay : Form {
                 }
                 stage[12] += vsw.Elapsed.TotalMilliseconds; vsw.Restart();
                 { barsX = (w - padR - barsWpx) / SS; barsW = barsWpx / SS; leftX = padL / SS; leftW = artW / SS; statusX = (padL + artW + gapA) / SS; statusW = statW / SS; }   // same layout in both variants
-                if (infoE > 0 && md != null) using (var g = Graphics.FromImage(big)) {   // details row: the cover drops and grows, text beside it, controls below
+                if (infoE > 0 && battInfo && m.HasBattery) using (var g = Graphics.FromImage(big)) DrawBattDetails(g, m, dark, fg, s, rowHpx, w, (float)infoE);
+                else if (infoE > 0 && md != null) using (var g = Graphics.FromImage(big)) {   // details row: the cover drops and grows, text beside it, controls below
                     g.TextRenderingHint = TextRenderingHint.AntiAlias; g.SmoothingMode = SmoothingMode.HighQuality; g.InterpolationMode = animatingExpand ? InterpolationMode.HighQualityBilinear : InterpolationMode.HighQualityBicubic;
                     float ie = (float)infoE;
                     int small = (int)Math.Round(cfg.ArtSize * s), big2 = (int)Math.Round(cfg.CoverSize * s);
@@ -1324,6 +1390,33 @@ unsafe class Overlay : Form {
                 return outBmp;
             }
         } } }
+    }
+
+    // Battery panel (row 2): headline (time left / charging rate / fully charged), one detail line, a level bar
+    // in the battery's own colour, then health and energy. Left-aligned with the capsule padding.
+    void DrawBattDetails(Graphics g, Model m, bool dark, Color fg, double s, int rowHpx, int w, float ie) {
+        g.TextRenderingHint = TextRenderingHint.AntiAlias; g.SmoothingMode = SmoothingMode.HighQuality;
+        string[] parts = (m.Batt ?? "").Split('|');
+        string title = parts.Length > 0 && parts[0] != "" ? parts[0] : BattStats.Title, line2 = parts.Length > 1 ? parts[1] : BattStats.Line2, line3 = parts.Length > 2 ? parts[2] : BattStats.Line3;
+        if (title == "") title = m.Charging ? "Plugged in" : "On battery";
+        float x0 = (float)(cfg.PadX * s), maxW = w - 2 * x0;
+        var tf = MakeFont(cfg.Font, cfg.FontSize * 0.86 * s, FontStyle.Bold); var af = MakeFont(cfg.Font, cfg.FontSize * 0.72 * s, FontStyle.Regular);
+        using (var ff = new StringFormat(StringFormat.GenericTypographic)) {
+            ff.Trimming = StringTrimming.EllipsisCharacter; ff.FormatFlags = StringFormatFlags.NoWrap;
+            float lineH = tf.GetHeight(g), lineA = af.GetHeight(g);
+            float block = lineH + (float)(1 * s) + (line2 != "" ? lineA : 0) + (float)(7 * s) + (float)(4 * s) + (float)(5 * s) + (line3 != "" ? lineA : 0);
+            float y = rowHpx + Math.Max((float)(2 * s), ((float)(cfg.DetailsHeight * s) - block) / 2 - (float)(3 * s));   // centred in the row, nudged up a touch
+            DrawTile(g, Tile(g, title, tf, fg, ff, maxW), x0, y, ie); y += lineH + (float)(1 * s);
+            if (line2 != "") { DrawTile(g, Tile(g, line2, af, Color.FromArgb(170, fg), ff, maxW), x0, y, ie); y += lineA; }
+            y += (float)(7 * s);
+            float bh = (float)(4 * s);   // level bar
+            Color fill = m.Charging ? Config.Col(cfg.ChargingColor, Color.LimeGreen) : m.Saver ? Config.Col(cfg.SaverColor, Color.Gold) : m.Percent < cfg.LowPercent ? Config.Col(cfg.LowColor, Color.Red) : fg;
+            using (var tb = new SolidBrush(Color.FromArgb((int)(0x40 * ie), fg))) using (var tp = Pill(x0, y, maxW, bh)) g.FillPath(tb, tp);
+            float fw = Math.Max(bh, maxW * Math.Min(100, Math.Max(0, m.Percent)) / 100f);
+            using (var fb = new SolidBrush(Color.FromArgb((int)(255 * ie), fill))) using (var fp = Pill(x0, y, fw, bh)) g.FillPath(fb, fp);
+            y += bh + (float)(5 * s);
+            if (line3 != "") DrawTile(g, Tile(g, line3, af, Color.FromArgb(170, fg), ff, maxW), x0, y, ie);
+        }
     }
 
     // filled transport icons: 0 previous (bar + triangle), 1 play (triangle), 2 pause (two bars), 3 next (triangle + bar); centred on (cx, cy)
@@ -1625,7 +1718,7 @@ unsafe class Overlay : Form {
         if (lsA > 0.01 && leftW > 0) DrawStatus(g, M + leftX, statusLeftMask != 0 ? statusLeftMask : lastLeftStatus, (float)lsA);
         double rsA = (rightTo == 5 ? Ease(rightT) : rightFrom == 5 ? 1 - Ease(rightT) : 0) * expand;
         if (rsA > 0.01 && barsW > 0) DrawStatus(g, M + barsX, statusRightMask != 0 ? statusRightMask : lastRightStatus, (float)rsA);
-        if (infoE > 0.02 && model != null && model.Media != null && model.Media.Duration > 0) {
+        if (infoE > 0.02 && !battInfo && model != null && model.Media != null && model.Media.Duration > 0) {
             var md = model.Media; double pos = md.Position + (md.Playing ? (DateTime.UtcNow - md.PosAt).TotalSeconds : 0); double frac = Math.Max(0, Math.Min(1, pos / md.Duration));
             float lx = M + progRect.X, lw = progRect.Width, ly = M + progRect.Y, lh = progRect.Height;
             Color c = ClockColor(false); int a = (int)Math.Round(255 * infoE);
@@ -1809,19 +1902,22 @@ unsafe class Overlay : Form {
         {   // audio tap runs only while the island is expanded (the expansion itself animates on the render thread)
             audio.SetCount(cfg.BarCount); if (expand > 0 && (rightTo == 1 || (rightFrom == 1 && rightT < 1))) audio.Start(); else audio.Stop();
         }
-        if (shown && cfg.MediaHover && cfg.MediaIsland) {   // media details: dwell on the album art to open a second row; only the cover and buttons take clicks
+        if (shown && ((cfg.MediaHover && cfg.MediaIsland) || cfg.BatteryHover)) {   // details: dwell on the album art (media) or the battery to open a second row; only the cover and buttons take clicks
             Native.POINT cp2; Native.GetCursorPos(out cp2);
             bool ctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
             bool playing = model != null && model.Media != null && (model.Media.Playing || model.Media.Paused) && leftTo == 1;
             bool forceInfo = Environment.GetEnvironmentVariable("WINDOWGLASS_FORCEINFO") == "1" || (dbgAnim && File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dev", "forceinfo.flag")));
             int lx = cp2.X - (winX + M), ly = cp2.Y - (winY + M);
             bool inCapsule = lx >= 0 && lx < capW && ly >= 0 && ly < capH;
-            bool overArt = forceInfo || (playing && !ctrl && !info && lx >= leftX && lx < leftX + leftW && ly >= 0 && ly < rowH);
-            if (!info) { if (overArt) { if (artHoverSince == DateTime.MinValue) artHoverSince = DateTime.UtcNow; if ((DateTime.UtcNow - artHoverSince).TotalMilliseconds >= cfg.HoverOpenMs) { info = true; artLeftAt = DateTime.MinValue; Wake(); } } else artHoverSince = DateTime.MinValue; }
-            else { if (inCapsule && !ctrl && !forceInfo) artLeftAt = DateTime.MinValue; else if (!forceInfo) { if (artLeftAt == DateTime.MinValue) artLeftAt = DateTime.UtcNow; else if ((DateTime.UtcNow - artLeftAt).TotalMilliseconds >= cfg.HoverCloseMs || ctrl) { info = false; artHoverSince = DateTime.MinValue; Wake(); } }
-                   if (!playing) { info = false; Wake(); } }
+            bool overArt = forceInfo || (cfg.MediaHover && cfg.MediaIsland && playing && !ctrl && !info && lx >= leftX && lx < leftX + leftW && ly >= 0 && ly < rowH);
+            bool forceBatt = Environment.GetEnvironmentVariable("WINDOWGLASS_FORCEBATT") == "1";
+            bool overBatt = forceBatt || !overArt && cfg.BatteryHover && model != null && model.HasBattery && !ctrl && !info && battX0 >= 0 && lx >= battX0 && lx < battX1 && ly >= 0 && ly < rowH;
+            if (!info) { if (overArt || overBatt) { if (artHoverSince == DateTime.MinValue || hoverBatt != overBatt) { artHoverSince = DateTime.UtcNow; hoverBatt = overBatt; }
+                    if ((DateTime.UtcNow - artHoverSince).TotalMilliseconds >= cfg.HoverOpenMs && (infoT <= 0 || battInfo == hoverBatt)) { battInfo = hoverBatt; info = true; artLeftAt = DateTime.MinValue; if (battInfo) { var mm = model; if (mm != null) mm.Batt = ""; } Wake(); } } else artHoverSince = DateTime.MinValue; }
+            else { if ((inCapsule && !ctrl && !forceInfo) || forceBatt) artLeftAt = DateTime.MinValue; else if (!forceInfo) { if (artLeftAt == DateTime.MinValue) artLeftAt = DateTime.UtcNow; else if ((DateTime.UtcNow - artLeftAt).TotalMilliseconds >= cfg.HoverCloseMs || ctrl) { info = false; artHoverSince = DateTime.MinValue; Wake(); } }
+                   if (!playing && !battInfo) { info = false; Wake(); } }
             hitZone = 0;
-            if (info && infoE >= 0.99 && !ctrl && inCapsule) { if (coverRect.Contains(lx, ly)) hitZone = 1; else for (int i = 0; i < 3; i++) if (btnRects[i].Contains(lx, ly)) hitZone = 2 + i; }
+            if (info && !battInfo && infoE >= 0.99 && !ctrl && inCapsule) { if (coverRect.Contains(lx, ly)) hitZone = 1; else for (int i = 0; i < 3; i++) if (btnRects[i].Contains(lx, ly)) hitZone = 2 + i; }
             if (hitZone == 0) pressedZone = 0;
             {   // feedback: the hovered element dims a little, more while the button is held; ~140 ms ease
                 bool moved = false; float st = pollTimer.Interval / 140f;

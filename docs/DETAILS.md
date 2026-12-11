@@ -68,6 +68,18 @@ animates away; resuming within that time just brightens it again. While the deta
 suspended: the 5 seconds only start counting once you leave the expanded view. `WINDOWGLASS_FAKEPAUSE=1` cycles a fake session
 between playing and paused for testing.
 
+## Battery details on hover
+
+Rest the mouse on the battery for the same dwell and the capsule opens the same second row with battery details:
+time remaining and the average draw on battery, the charge rate and time to full while charging, or "Fully charged";
+then a level bar in the battery's colour and health (full charge vs design capacity) with the energy left in Wh.
+Numbers come from Windows' battery report (`Windows.Devices.Power`), smoothed so they hold still: time left divides
+the energy remaining by the draw averaged over ~3 minutes, shows in 10 / 5 / 1 minute steps (above 2 h / 1-2 h /
+under 1 h) and only moves once the estimate has clearly left the shown value; the charge rate averages over ~10 s.
+Plugged in, the mode follows the charger rather than the rate's sign (trickle charging flips it near full): 95% and
+up counts as fully charged until it drops below 92%. Nothing in the panel takes clicks.
+Settings: `BatteryHover`. Debug: `WINDOWGLASS_FORCEBATT=1` holds the battery panel open.
+
 ## Status indicators
 
 Where the status icons sit depends on what else is showing:
